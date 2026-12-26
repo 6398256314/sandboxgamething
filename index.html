@@ -22,6 +22,7 @@ canvas{position:fixed;inset:0}
   <input id="code" maxlength="6" placeholder="ROOM CODE" autocomplete="off">
   <div><button id="solo">Solo</button> <button id="host">Host</button> <button id="join">Join</button> <button id="quick">Quick match</button></div>
   <label><input id="vc" type="checkbox" style="width:auto"> Let Mimics copy my voice</label>
+  <div><button id="movemode">Movement: GORILLA</button></div>
   <div id="status">Pick a mode, then press ENTER VR.</div>
 </div>
 <script type="module">
@@ -41,7 +42,7 @@ scene.background = new THREE.Color(0x05070a);
 scene.fog = new THREE.Fog(0x05070a, 4, 30);
 const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, .05, 100);
 camera.position.set(0,1.6,0);
-const rig = new THREE.Group(); rig.add(camera); scene.add(rig);
+const rig = new THREE.Group(), eye = new THREE.Group(); rig.add(eye); eye.add(camera); scene.add(rig); // eye lowers you in gorilla mode
 const hemi = new THREE.HemisphereLight(0x52688a, 0x151008, .9); scene.add(hemi);
 const lamp = new THREE.SpotLight(0xfff0d0, 40, 22, .55, .5, 1.5);
 lamp.target.position.set(0,0,-1); camera.add(lamp, lamp.target);
@@ -400,10 +401,10 @@ function showItems(list){
 }
 
 const myHands = [0,1].map(i => {
-  const grip = renderer.xr.getControllerGrip(i); rig.add(grip);
+  const grip = renderer.xr.getControllerGrip(i); eye.add(grip);
   const mesh = new THREE.Group(); scene.add(mesh);
   const h = {grip, mesh, anchor:null, normal:V(), prev:V(), src:null, speed:0, last:V()};
-  const ctrl = renderer.xr.getController(i); rig.add(ctrl);
+  const ctrl = renderer.xr.getController(i); eye.add(ctrl);
   ctrl.addEventListener('connected', e => h.src = e.data);
   return h;
 });
@@ -474,62 +475,94 @@ function pushOut(p, r, normal){
 const vel = V();
 let turnReady = true;
 const headPos = () => camera.getWorldPosition(V());
+const GTAG_EYE=1.1, REACH=1.4, GTAG_TOP=4, STICK_SPEED=4.8, JUMP=5.6;
+let mode='gtag', standing=0, flash='', flashT=0, yWas=false, aWas=false;
+try { if (localStorage.getItem('deadair-move')==='stick') mode='stick'; } catch {}
+function setMode(m){
+  mode=m; try { localStorage.setItem('deadair-move',m); } catch {}
+  $('movemode').textContent = 'Movement: '+(m==='gtag'?'GORILLA':'JOYSTICK');
+  flash = m==='gtag' ? 'GORILLA MOVEMENT\nPush off the floor with your hands\nY: joystick' : 'JOYSTICK MOVEMENT\nLeft stick move · A jump · grip to climb\nY: gorilla';
+  flashT=5; vel.set(0,0,0); myHands.forEach(h=>{h.anchor=null; h.prev.set(0,0,0);});
+}
+const pad = side => myHands.find(h=>h.src?.handedness===side)?.src?.gamepad;
 function move(dt){
+  const y = !!pad('left')?.buttons[5]?.pressed;
+  if (y && !yWas) setMode(mode==='gtag'?'stick':'gtag');
+  yWas=y;
+  const gtag = mode==='gtag';
+  standing = Math.max(standing, camera.position.y);
+  eye.position.y = gtag ? -Math.max(0, standing-GTAG_EYE) : 0;
   rig.updateMatrixWorld(true);
   const push = V(); let n = 0;
+  const chest = headPos(); chest.y -= .15;
   for (const h of myHands){
     const p = h.grip.getWorldPosition(V());
+    if (gtag) p.sub(chest).multiplyScalar(REACH).add(chest); // longer ape arms
     const local = h.grip.position;
     h.speed += ((dt ? local.distanceTo(h.last)/dt : 0) - h.speed)*.2; h.last.copy(local);
+    const canGrab = gtag || !!h.src?.gamepad?.buttons[1]?.pressed;
     if (h.anchor){
       const off = tmp.subVectors(p, h.anchor);
-      if (off.dot(h.normal) > .025 || off.length() > .7) h.anchor=null;
+      if (!canGrab || off.dot(h.normal) > (gtag?.025:.25) || off.length() > .9) h.anchor=null;
     }
-    if (!h.anchor){
-      const q = p.clone(), nrm = V();
+    if (!h.anchor && canGrab){
+      const q = p.clone(), nrm = V(), from = h.prev.lengthSq()?h.prev:p;
       // sweep from last frame so fast swings don't pass through thin things
       for (let i=1;i<=5;i++){
-        q.lerpVectors(h.prev.lengthSq()?h.prev:p, p, i/5);
-        if (pushOut(q,.07,nrm)) { h.anchor=q.clone(); h.normal.copy(nrm); break; }
+        q.lerpVectors(from, p, i/5);
+        if (pushOut(q,gtag?.07:.12,nrm)) { h.anchor=q.clone(); h.normal.copy(nrm); break; }
       }
     }
-    h.prev.copy(p);
     if (h.anchor){ push.add(tmp.subVectors(h.anchor,p)); n++; h.mesh.position.copy(h.anchor); }
     else h.mesh.position.copy(p);
+    h.prev.copy(h.mesh.position);
   }
+  const stick = pad('left'), sx = stick?.axes[2]||0, sz = stick?.axes[3]||0;
+  const a = !!pad('right')?.buttons[4]?.pressed;
   if (n){
     push.divideScalar(n);
     rig.position.add(push);
-    if (dt) vel.lerp(push.divideScalar(dt), .35);
-    vel.clampLength(0,6.5);
+    if (dt) vel.lerp(push.divideScalar(dt), .5);
+    vel.clampLength(0,GTAG_TOP+1.5);
+    const flat = Math.hypot(vel.x,vel.z); if (flat>GTAG_TOP){ vel.x*=GTAG_TOP/flat; vel.z*=GTAG_TOP/flat; }
   } else {
+    if (!gtag){
+      const f = camera.getWorldDirection(V()); f.y=0; f.normalize();
+      const mag = Math.hypot(sx,sz), k = mag<.15 ? 0 : STICK_SPEED/Math.max(1,mag);
+      vel.x = (-f.z*sx - f.x*sz)*k; vel.z = (f.x*sx - f.z*sz)*k;
+      if (a && !aWas && grounded) vel.y=JUMP;
+    }
     vel.y -= 9.8*dt;
     rig.position.addScaledVector(vel, dt);
   }
-  // keep head and chest out of walls
+  aWas=a; grounded=false;
+  // keep head and body out of walls, feet on the floor
   rig.updateMatrixWorld(true);
-  const head = headPos();
-  for (const [drop,r] of [[0,.18],[.55,.22],[Math.max(.55,camera.position.y-.2),.2]]){
+  const head = headPos(), tall = camera.position.y + eye.position.y;
+  const feet = Math.max(.1, tall-.2);
+  for (const [drop,r] of [[0,.18],[Math.min(.55,feet),.2],[feet,.2]]){
     const p = head.clone(); p.y -= drop;
     const before = p.clone(), nrm = V();
     if (pushOut(p,r,nrm)){
       const fix = p.sub(before); rig.position.add(fix); head.add(fix);
       const into = vel.dot(nrm); if (into<0) vel.addScaledVector(nrm,-into);
-      if (!n && nrm.y>.7) { vel.x*=.85; vel.z*=.85; }
+      if (nrm.y>.7){ grounded=true; if (!n && gtag){ vel.x*=.9; vel.z*=.9; } }
     }
   }
   if (rig.position.y < -3) shownRound=-1;
   // snap turn on right stick
-  const x = myHands.find(h=>h.src?.handedness==='right')?.src?.gamepad?.axes[2] || 0;
+  const x = pad('right')?.axes[2] || 0;
   if (Math.abs(x)<.3) turnReady=true;
   else if (turnReady && Math.abs(x)>.7){
     turnReady=false;
-    const a = -Math.sign(x)*Math.PI/4, c = headPos();
-    rig.position.sub(c).applyAxisAngle(V(0,1,0),a).add(c);
-    rig.rotation.y += a;
+    const turn = -Math.sign(x)*Math.PI/4, c = headPos();
+    rig.position.sub(c).applyAxisAngle(V(0,1,0),turn).add(c);
+    rig.rotation.y += turn;
     myHands.forEach(h => {h.anchor=null; h.prev.set(0,0,0);});
   }
 }
+let grounded=false;
+renderer.xr.addEventListener('sessionstart', () => { standing=0; setMode(mode); });
 
 // ---------- world state (solo player or host is in charge) ----------
 let nick='ИГРОК'+(Math.random()*90+10|0), roomCode='', world = null, isHost = true, started = false, myId = 'me';
@@ -854,6 +887,9 @@ function deathScreen(dead,cause,dt){
   black.visible=deathText.visible=dead && deathTime<6; // then you can watch your friends
 }
 
+$('movemode').onclick = () => setMode(mode==='gtag'?'stick':'gtag');
+if (mode==='stick') setMode('stick');
+
 // ---------- HUD ----------
 const hudCanvas = document.createElement('canvas'); hudCanvas.width=512; hudCanvas.height=160;
 const hudTex = new THREE.CanvasTexture(hudCanvas);
@@ -893,7 +929,7 @@ renderer.setAnimationLoop(() => {
     const arms = (myHands[0].speed+myHands[1].speed)/2;
     const me = {vc:$('vc').checked, name:nick, head:head.toArray(), fwd:fwd.toArray(), q:camera.getWorldQuaternion(new THREE.Quaternion()).toArray(),
       lh:myHands[0].mesh.position.toArray(), rh:myHands[1].mesh.position.toArray(),
-      hq:myHands.map(h=>h.mesh.quaternion.toArray()), motion:Math.max(arms, Math.hypot(vel.x,vel.z)/2), noise:Math.max(micLevel(), Math.min(1,arms/3))};
+      hq:myHands.map(h=>h.mesh.quaternion.toArray()), motion:Math.max(arms, Math.hypot(vel.x,vel.z)/2), noise:Math.max(micLevel(), Math.min(1,arms/3), mode==='stick'?Math.hypot(vel.x,vel.z)/9:0)};
     send += dt;
     const tick = send > .066; if (tick) send=0;
     if (isHost){
@@ -926,7 +962,8 @@ renderer.setAnimationLoop(() => {
     deathScreen(dead,w.players[myId]?.cause,dt);
     scene.fog.color.setHex(dead ? 0x2a0508 : L.sky); scene.background.copy(scene.fog.color);
     const carry = w.st.items.find(f=>f.by===myId);
-    setHud(w.end ? w.msg : dead ? 'ТЫ ПОЙМАН · TAKEN\nWait for your friends' :
+    flashT-=dt;
+    setHud(flashT>0 && !dead && !w.end ? flash : w.end ? w.msg : dead ? 'ТЫ ПОЙМАН · TAKEN\nWait for your friends' :
       w.time<7 ? L.name+'\n'+L.brief : w.bellOut ? 'ЗВОНИ! · RING THE EXIT BELL' : carry ? 'Carrying: '+(FOOD[carry.type]?.[0]||carry.type) : '');
   }
   renderer.render(scene,camera);
